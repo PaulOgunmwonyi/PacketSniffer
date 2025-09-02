@@ -4,6 +4,13 @@ import signal
 from scapy.all import sniff, IP, TCP, UDP, wrpcap
 
 captured_packets = []
+packet_counts = {
+    "TCP": 0,
+    "UDP": 0,
+    "IP": 0,
+    "Other": 0,
+    "Total": 0
+}
 stop_sniffing = False
 
 def get_tcp_flags(tcp):
@@ -31,8 +38,10 @@ def packet_callback(packet):
         info_line = ""
 
         captured_packets.append(packet)
+        packet_counts["Total"] += 1
 
         if TCP in packet:
+            packet_counts["TCP"] += 1
             proto = "TCP"
             ip = packet[IP]
             tcp = packet[TCP]
@@ -53,6 +62,7 @@ def packet_callback(packet):
             else:
                 info_line = f"TCP packet from {ip.src}:{tcp.sport} to {ip.dst}:{tcp.dport}"
         elif UDP in packet:
+            packet_counts["UDP"] += 1
             proto = "UDP"
             ip = packet[IP]
             udp = packet[UDP]
@@ -67,12 +77,14 @@ def packet_callback(packet):
             else:
                 info_line = f"UDP packet from {ip.src}:{udp.sport} to {ip.dst}:{udp.dport}"
         elif IP in packet:
+            packet_counts["IP"] += 1
             proto = "IP"
             ip = packet[IP]
             details.append(f"[{proto}] {ip.src} -> {ip.dst}")
             details.append(f"Length: {length}")
             info_line = f"IP packet from {ip.src} to {ip.dst}"
         else:
+            packet_counts["Other"] += 1
             proto = "Other"
             details.append(f"[{proto}] Length: {length}")
             info_line = "Non-IP packet"
@@ -105,5 +117,8 @@ if __name__ == "__main__":
     if captured_packets:
         wrpcap('captured_packets.pcap', captured_packets)
         print(f"Saved {len(captured_packets)} packets to captured_packets.pcap")
+        print("Totals:")
+        for key in ["TCP", "UDP", "IP", "Other", "Total"]:
+            print(f"{key} packets: {packet_counts[key]}")
     else:
         print("No packets captured.")

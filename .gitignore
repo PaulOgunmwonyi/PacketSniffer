@@ -1,4 +1,5 @@
 notes.txt
+captured_packets.pcap
 __pycache__/
 *.pyc
 .env
