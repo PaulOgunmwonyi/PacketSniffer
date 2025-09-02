@@ -1,9 +1,10 @@
-
 import argparse
 import time
+import signal
 from scapy.all import sniff, IP, TCP, UDP, wrpcap
 
 captured_packets = []
+stop_sniffing = False
 
 def get_tcp_flags(tcp):
     flags = []
@@ -39,7 +40,6 @@ def packet_callback(packet):
             details.append(f"[{proto}] {ip.src}:{tcp.sport} -> {ip.dst}:{tcp.dport}")
             details.append(f"Flags: {flags}")
             details.append(f"Length: {length}")
-            # Info line for TCP
             if tcp.dport == 80 or tcp.sport == 80:
                 info_line = "HTTP traffic (web browsing)"
             elif tcp.dport == 443 or tcp.sport == 443:
@@ -58,7 +58,6 @@ def packet_callback(packet):
             udp = packet[UDP]
             details.append(f"[{proto}] {ip.src}:{udp.sport} -> {ip.dst}:{udp.dport}")
             details.append(f"Length: {length}")
-            # Info line for UDP
             if udp.dport == 53 or udp.sport == 53:
                 info_line = "DNS query/response"
             elif udp.dport == 67 or udp.sport == 67 or udp.dport == 68 or udp.sport == 68:
@@ -83,25 +82,28 @@ def packet_callback(packet):
             print(line)
         print(f"Info: {info_line}")
         print()
+    except Exception as e:
+        print(f"Error processing packet: {e}")
+
+def signal_handler(sig, frame):
+    global stop_sniffing
+    stop_sniffing = True
+    print("\nCtrl+C detected, stopping packet capture...")
 
 def run_sniffer(args):
-    try:
-        print(f"Using filter: {args.filter}")
-        sniff(prn=packet_callback, store=0, iface=args.iface, filter=args.filter)
-    except KeyboardInterrupt:
-        pass
+    sniff(prn=packet_callback, store=0, iface=args.iface, filter=args.filter,
+          stop_filter=lambda x: stop_sniffing)
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGINT, signal_handler)
     parser = argparse.ArgumentParser(description="Advanced Packet Sniffer with Filtering")
     parser.add_argument('--filter', type=str, default='ip', help='BPF filter string (e.g., "tcp and src port 80 and dst host 192.168.1.10")')
     parser.add_argument('--iface', type=str, default='en0', help='Network interface to sniff on (default: en0)')
     args = parser.parse_args()
-    try:
-        run_sniffer(args)  # EX: sudo python3 app.py --filter "tcp and src port 80 and dst host 192.168.1.10"
-    except KeyboardInterrupt:
-        print("Packet sniffing stopped by user.")
-        if captured_packets:
-            wrpcap('captured_packets.pcap', captured_packets)
-            print(f"Saved {len(captured_packets)} packets to captured_packets.pcap")
-        else:
-            print("No packets captured.")
+    run_sniffer(args)
+    print("Packet sniffing stopped by user.")
+    if captured_packets:
+        wrpcap('captured_packets.pcap', captured_packets)
+        print(f"Saved {len(captured_packets)} packets to captured_packets.pcap")
+    else:
+        print("No packets captured.")
