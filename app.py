@@ -2,7 +2,10 @@ import argparse
 import time
 import signal
 from scapy.all import sniff, IP, TCP, UDP, wrpcap
+import json
+from scapy.layers.inet import ICMP
 
+# Global state
 captured_packets = []
 packet_counts = {
     "TCP": 0,
@@ -13,6 +16,23 @@ packet_counts = {
 }
 stop_sniffing = False
 
+# Detection state
+port_scan_tracker = {}
+syn_tracker = {}
+icmp_tracker = {}
+alerts = []
+SUSPICIOUS_PORTS = {23: "Telnet", 445: "SMB", 3389: "RDP", 1433: "MSSQL", 1521: "Oracle", 3306: "MySQL", 5432: "PostgreSQL"}
+ALERTS_FILE = "alerts.json"
+
+# Save alerts to a file
+def save_alerts():
+    try:
+        with open(ALERTS_FILE, "w") as f:
+            json.dump(alerts, f, indent=2)
+    except Exception as e:
+        print(f"Error saving alerts: {e}")
+
+# Get TCP flags as a string
 def get_tcp_flags(tcp):
     flags = []
     if tcp.flags & 0x02:
@@ -29,6 +49,7 @@ def get_tcp_flags(tcp):
         flags.append("URG")
     return ", ".join(flags) if flags else "None"
 
+# Packet callback function
 def packet_callback(packet):
     try:
         ts = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(packet.time))
@@ -36,6 +57,9 @@ def packet_callback(packet):
         proto = None
         details = []
         info_line = ""
+
+        # Detection variables
+        alert_triggered = False
 
         captured_packets.append(packet)
         packet_counts["Total"] += 1
@@ -61,6 +85,64 @@ def packet_callback(packet):
                 info_line = "DNS over TCP"
             else:
                 info_line = f"TCP packet from {ip.src}:{tcp.sport} to {ip.dst}:{tcp.dport}"
+
+            # Rule: Suspicious Ports
+            if tcp.dport in SUSPICIOUS_PORTS or tcp.sport in SUSPICIOUS_PORTS:
+                port = tcp.dport if tcp.dport in SUSPICIOUS_PORTS else tcp.sport
+                alert = {
+                    "timestamp": ts,
+                    "type": "Suspicious Port",
+                    "src": ip.src,
+                    "dst": ip.dst,
+                    "port": port,
+                    "desc": f"Traffic to suspicious port {port} ({SUSPICIOUS_PORTS.get(port, 'Unknown')})"
+                }
+                alerts.append(alert)
+                save_alerts()
+                print(f"ALERT: Suspicious Port {port} from {ip.src} to {ip.dst}")
+                alert_triggered = True
+
+            # Rule: SYN Flood
+            if "SYN" in flags and "ACK" not in flags:
+                key = (ip.src, ip.dst)
+                now = time.time()
+                syn_tracker.setdefault(key, []).append(now)
+                # Remove old SYNs (>3s)
+                syn_tracker[key] = [t for t in syn_tracker[key] if now - t < 3]
+                if len(syn_tracker[key]) > 100:
+                    alert = {
+                        "timestamp": ts,
+                        "type": "SYN Flood",
+                        "src": ip.src,
+                        "dst": ip.dst,
+                        "count": len(syn_tracker[key]),
+                        "desc": f"Possible SYN Flood: {len(syn_tracker[key])} SYNs in 3 seconds"
+                    }
+                    alerts.append(alert)
+                    save_alerts()
+                    print(f"ALERT: Possible SYN Flood from {ip.src} to {ip.dst} → {len(syn_tracker[key])} SYNs in 3 seconds")
+                    alert_triggered = True
+
+            # Rule: Port Scan
+            key = ip.src
+            now = time.time()
+            port_scan_tracker.setdefault(key, []).append((tcp.dport, now))
+            # Remove old attempts (>3s)
+            port_scan_tracker[key] = [(p, t) for p, t in port_scan_tracker[key] if now - t < 3]
+            unique_ports = set(p for p, t in port_scan_tracker[key])
+            if len(unique_ports) >= 50:
+                alert = {
+                    "timestamp": ts,
+                    "type": "Port Scan",
+                    "src": ip.src,
+                    "dst": ip.dst,
+                    "ports": list(unique_ports),
+                    "desc": f"Possible Port Scan: {len(unique_ports)} ports in 3 seconds"
+                }
+                alerts.append(alert)
+                save_alerts()
+                print(f"ALERT: Possible Port Scan from {ip.src} → {len(unique_ports)} ports in 3 seconds")
+                alert_triggered = True
         elif UDP in packet:
             packet_counts["UDP"] += 1
             proto = "UDP"
@@ -76,6 +158,22 @@ def packet_callback(packet):
                 info_line = "NTP traffic (time sync)"
             else:
                 info_line = f"UDP packet from {ip.src}:{udp.sport} to {ip.dst}:{udp.dport}"
+
+            # Rule: Suspicious Ports
+            if udp.dport in SUSPICIOUS_PORTS or udp.sport in SUSPICIOUS_PORTS:
+                port = udp.dport if udp.dport in SUSPICIOUS_PORTS else udp.sport
+                alert = {
+                    "timestamp": ts,
+                    "type": "Suspicious Port",
+                    "src": ip.src,
+                    "dst": ip.dst,
+                    "port": port,
+                    "desc": f"Traffic to suspicious port {port} ({SUSPICIOUS_PORTS.get(port, 'Unknown')})"
+                }
+                alerts.append(alert)
+                save_alerts()
+                print(f"ALERT: Suspicious Port {port} from {ip.src} to {ip.dst}")
+                alert_triggered = True
         elif IP in packet:
             packet_counts["IP"] += 1
             proto = "IP"
@@ -83,6 +181,29 @@ def packet_callback(packet):
             details.append(f"[{proto}] {ip.src} -> {ip.dst}")
             details.append(f"Length: {length}")
             info_line = f"IP packet from {ip.src} to {ip.dst}"
+
+        # ICMP Flood / Ping of Death
+        if ICMP in packet:
+            icmp = packet[ICMP]
+            if icmp.type == 8:  # Echo request
+                key = ip.src
+                now = time.time()
+                icmp_tracker.setdefault(key, []).append(now)
+                # Remove old requests (>3s)
+                icmp_tracker[key] = [t for t in icmp_tracker[key] if now - t < 3]
+                if len(icmp_tracker[key]) > 100:
+                    alert = {
+                        "timestamp": ts,
+                        "type": "ICMP Flood",
+                        "src": ip.src,
+                        "dst": ip.dst,
+                        "count": len(icmp_tracker[key]),
+                        "desc": f"Possible ICMP Flood: {len(icmp_tracker[key])} echo requests in 3 seconds"
+                    }
+                    alerts.append(alert)
+                    save_alerts()
+                    print(f"ALERT: Possible ICMP Flood from {ip.src} → {len(icmp_tracker[key])} echo requests in 3 seconds")
+                    alert_triggered = True
         else:
             packet_counts["Other"] += 1
             proto = "Other"
@@ -94,14 +215,19 @@ def packet_callback(packet):
             print(line)
         print(f"Info: {info_line}")
         print()
+        # Optionally print alert info
+        if alert_triggered:
+            print("Alert saved to alerts.json\n")
     except Exception as e:
         print(f"Error processing packet: {e}")
 
+# Signal handler for graceful shutdown
 def signal_handler(sig, frame):
     global stop_sniffing
     stop_sniffing = True
     print("\nCtrl+C detected, stopping packet capture...")
 
+# Run the packet sniffer
 def run_sniffer(args):
     sniff(prn=packet_callback, store=0, iface=args.iface, filter=args.filter,
           stop_filter=lambda x: stop_sniffing)
@@ -109,6 +235,7 @@ def run_sniffer(args):
 if __name__ == "__main__":
     signal.signal(signal.SIGINT, signal_handler)
     parser = argparse.ArgumentParser(description="Advanced Packet Sniffer with Filtering")
+    # For ex: sudo python3 app.py --filter "tcp" 
     parser.add_argument('--filter', type=str, default='ip', help='BPF filter string (e.g., "tcp and src port 80 and dst host 192.168.1.10")')
     parser.add_argument('--iface', type=str, default='en0', help='Network interface to sniff on (default: en0)')
     args = parser.parse_args()
